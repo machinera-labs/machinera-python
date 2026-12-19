@@ -30,7 +30,7 @@ Machinera(
     max_concurrency: int | None = None,
     cancel_on_interrupt: bool = False,
     transport: Literal["auto", "job"] | httpx.BaseTransport = "auto",
-    sync_replay: Literal["never", "always"] = "never",
+    sync_replay: Literal["never"] = "never",
     http_client: httpx.Client | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleeper: Callable[[float], None] = time.sleep,
@@ -54,7 +54,7 @@ Omitted `timeout` and `max_retries` use the [defaults](#defaults).
 | `limits` | `None` constructs `Limits()`. |
 | `max_concurrency` | Positive integer limiting active operations on this client, or `None` for no client semaphore. Waits count toward the deadline. Other clients are not limited, so a client built per call gets no cross-client cap. |
 | `transport` | Two unrelated meanings share this parameter. The route mode: `"auto"` selects multipart sync or a durable job by encoded size, falling back to a durable job when the synchronous route refuses the request before starting work (see `transcribe_file`); `"job"` always selects a durable job. An HTTP transport: a custom `httpx.BaseTransport` replaces the HTTP layer and fixes the route mode at `"auto"`; pass `idempotency_key` to force durable jobs with it. |
-| `sync_replay` | Exactly `"never"` (the default) or `"always"`; any other value raises `ValueError`. See [Synchronous replay](#synchronous-replay). |
+| `sync_replay` | Only `"never"` (the default) is supported. Any other value raises `ValueError`. See [Synchronous replay](#synchronous-replay). |
 | `cancel_on_interrupt` | Blocking client only; default `False`. When `True`, install a chaining SIGINT handler; construct and close on the main thread. See [cancel](#cancel). |
 | `http_client` | Optional caller-owned `httpx.Client`; cannot be combined with a custom transport. Its pool settings and lifetime remain the caller's responsibility. |
 | `clock`, `sleeper` | Monotonic time and delay functions, injectable for tests. |
@@ -133,19 +133,19 @@ Transport-level retries use the [httpx default of zero](https://www.python-httpx
 
 #### Synchronous replay
 
-`sync_replay` controls only an unkeyed synchronous request that fails after its body
-was sent: a lost response, a retryable status response, or any other 5xx the service
-did not mark `retryable: false`.
+The synchronous endpoint cannot deduplicate a second request. Both clients
+retry connection failures before sending and definitive retryable refusals only.
+A transfer failure (`4004`) can mean processing started, so the SDK does not
+replay it.
 
-| Value | Behavior |
+| `sync_replay` value | Behavior |
 | --- | --- |
-| `"never"` | Raises `AmbiguousSubmissionError` for a lost response; error responses follow [`is_transient`](#machineraerror) and the [retry rules](#retrypolicy). |
-| `"always"` | Replays the identical request under `RetryPolicy.max_attempts`, the same backoff, and the call deadline. Exhausted attempts raise the last `APIConnectionError`, `APITimeoutError`, or status error with `is_transient` `True`; an expired deadline raises `DeadlineExceededError`. A replayed request may run and be billed more than once. |
+| `"never"` | Raises `AmbiguousSubmissionError` for a lost response. Error responses follow [`is_transient`](#machineraerror) and the [retry rules](#retrypolicy). |
+| `"always"` | Both constructors raise `ValueError`. For safe retries after a lost response, use `transport="job"` or pass an `idempotency_key` to `transcribe_file` on the original call. |
 
-A 5xx marked `retryable: false` and other non-retryable responses are never replayed.
 The [job-fallback refusals](#transcribe_file) immediately submit as a job without
 replaying the synchronous request, regardless of `retryable`. Codes `4003`/`4007`
-never replay or fall back, even with `"always"`: processing may have started.
+never replay or fall back because processing may have started.
 These errors have `is_transient=False`; retain `request_id` and `operation_key`
 and contact support before resubmitting. Keyed calls, durable jobs, polling,
 and uploads are unaffected.
@@ -370,8 +370,10 @@ close when pending reads finish.
 With `transport="auto"`, an unkeyed synchronous request the service refuses before
 starting any work is submitted once as a durable job instead, with the same encoded
 body, operation key, deadline, and limits; `phase` becomes `"job_submit"`. This
-applies to a size refusal (HTTP 413 without a code, `1021`, or
-`1022`) and to refusals `4002`, `4005`, `4006`, or `4008`, regardless of `retryable`.
+applies to a size refusal (HTTP 413 without a code or with `1021` or `1022`),
+HTTP 502 with `4002`, and HTTP 503 with `4005`, `4006`, or `4008`, regardless of `retryable`.
+If a code does not match its declared HTTP status, the SDK neither retries the
+synchronous request nor switches to a job.
 The job POST uses the call’s existing operation key as its `Idempotency-Key`.
 Codes `4003`/`4007` may indicate work already started: no job fallback or replay
 is attempted, and `is_transient` is `False`. Save `request_id` and `operation_key`
@@ -382,7 +384,7 @@ Raises the common operation exceptions below, plus `PayloadTooLargeError` for
 service upload or local descriptor size limits, `ValueError` for invalid input values or simultaneous use of
 one handle, and `TypeError` for unsupported input types. `IntegrityError` reports
 changes to file size or content during preparation or streaming. After-send
-synchronous failures follow [`sync_replay`](#synchronous-replay).
+synchronous failures follow [synchronous replay](#synchronous-replay).
 
 #### `transcribe_url`
 
@@ -552,7 +554,7 @@ the completion grace period or `upload_deadline`.
 failed job reports it, the error is `TerminalIntegrityError`, which is also a
 `TerminalJobError`. `3001` is a 429, so it raises `RateLimitError`
 rather than `UploadError` and honors `Retry-After` under the normal retry policy.
-Envelope `retryable` governs the exception's `retryable` attribute and ordinary
+The code and envelope guidance determine `retryable` and ordinary
 HTTP retries of replay-safe requests under
 [retryable precedence](#retryable-precedence) and the
 [retry rules](#common-operation-exceptions). The definitive submission-expiry
@@ -578,7 +580,7 @@ for HTTP failures as mapped below. `APIConnectionError` covers network failures,
 closed clients, exhausted connection retries, and local I/O failures.
 `APIResponseValidationError` reports a response body or shape the SDK cannot use
 and is never retried automatically. `APITimeoutError` covers HTTP phase timeouts where replay is safe;
-after-send synchronous failures follow [`sync_replay`](#synchronous-replay).
+after-send synchronous failures follow [synchronous replay](#synchronous-replay).
 `DeadlineExceededError` bounds total work and polling; `TranscriptionInterrupted`
 wraps keyboard interruption or `Machinera.cancel()` with recovery context. Both
 are `RecoverableJobError`. `TerminalJobError` reports an observed failed job, or a status other than `"queued"`, `"processing"`, or
@@ -586,7 +588,7 @@ are `RecoverableJobError`. `TerminalJobError` reports an observed failed job, or
 
 Safe retries keep the same encoded request and operation key. Authentication,
 permission, and terminal job errors are never automatically resubmitted. See [retryable precedence](#retryable-precedence) and
-[`sync_replay`](#synchronous-replay) for retry eligibility.
+[synchronous replay](#synchronous-replay) for retry eligibility.
 Accepted jobs can outlive a timeout; use their ID with `resume`. Once the service no
 longer keeps a key's replay or result, only a new key can submit again, and that is a
 new job and a new charge, not a retry.
@@ -679,6 +681,7 @@ RetryPolicy(
     max_delay: float = ...,
     poll_interval: float = ...,
     max_polls: int | None = ...,
+    max_retry_after: float = ...,
 ) -> RetryPolicy
 ```
 
@@ -688,10 +691,16 @@ a positive integer. `max_polls` is `None` or a positive integer. Delays are
 positive finite seconds, with `initial_delay <= max_delay`. Invalid values raise
 `ValueError` or `TypeError`. Retry delay is
 `min(initial_delay * 2**retry_index, max_delay)` multiplied by uniform jitter in
-`[0.75, 1]`. Valid `Retry-After` seconds or HTTP dates set a minimum wait, even above
-that cap; a valid `retry-after-ms` header takes precedence over `Retry-After`. A
-required wait that cannot fit inside the deadline raises `DeadlineExceededError`. Normal polls use `poll_interval`, subject to
-`Retry-After`, without consuming transient attempts.
+`[0, 1]`. The SDK waits at least the larger valid hint from `Retry-After`
+(seconds or HTTP date) and `retry-after-ms` (milliseconds). If the minimum
+exceeds `max_retry_after`, it raises the original error without waiting.
+Otherwise a wait that cannot fit inside the deadline raises `DeadlineExceededError`.
+Normal polls use `poll_interval` subject to `Retry-After` and the deadline.
+Each poll gets its own transient attempt budget. The SDK bounds automatic
+keyed POST replays by the [retention period](#retention-defaults)
+from the first keyed POST in the call. Exceeding that period raises a
+non-transient `DeadlineExceededError`. Count any earlier use of a saved key
+when setting the deadline.
 
 Polling rule: the call's deadline and a positive `max_polls` bound the polling of a
 pending job. A failed status read or an interrupt can end the call earlier while the
@@ -731,10 +740,11 @@ duration constraints; raising a local threshold does not change server limits.
 | `TimeoutPolicy.pool` | `600` | Seconds to wait for a connection. |
 | `TimeoutPolicy.poll_request` | `30` | Seconds per status read. |
 | `TimeoutPolicy.deadline` | `3600` | Total seconds per call. |
-| `RetryPolicy.max_attempts` | `3` | Attempts per step, including the first. |
+| `RetryPolicy.max_attempts` | `5` | Attempts per step, including the first. |
 | `RetryPolicy.initial_delay` | `0.5` | First retry pause, seconds. |
+| `RetryPolicy.max_retry_after` | `60` | Largest accepted retry hint, in seconds. |
 | `RetryPolicy.max_delay` | `8` | Longest computed pause, seconds. |
-| `RetryPolicy.poll_interval` | `1` | Seconds between status reads. |
+| `RetryPolicy.poll_interval` | `2` | Seconds between status reads, generated from the service's pending-job `Retry-After` hint. |
 | `RetryPolicy.max_polls` | `None` | Optional cap on status reads. |
 | `Limits.sync_inline_body_bytes` | `26,214,400` | Largest synchronous request. |
 | `Limits.job_multipart_body_bytes` | `52,428,800` | Largest multipart durable job. |
@@ -821,9 +831,8 @@ Frozen Pydantic model with optional `code: int`, `message: str`, `type: str`,
 `retryable: bool`, and `details: Any` fields, all defaulting to `None`.
 `raw` preserves original fields and extra metadata. Text is validated strictly.
 
-A failed job's code becomes `TerminalJobError.code`, and its `retryable` becomes
-`TerminalJobError.retryable` (the SDK's code table supplies it when the service sends
-none, and a code the SDK does not know is then `False`). `JobError.retryable` is `None`
+A failed job's code becomes `TerminalJobError.code`. Its `retryable` follows
+[retryable precedence](#retryable-precedence). `JobError.retryable` is `None`
 only on the snapshot, when the service sent no flag; `TerminalJobError.retryable` is
 never `None`. Job-level codes:
 
@@ -906,11 +915,11 @@ subclass. Local argument validation uses built-in `ValueError` or `TypeError`.
 Read-only `is_transient: bool` is `True` when repeating the identical call, as made,
 is safe and may succeed, as the SDK classifies it by the rows below. `False` does
 not mean a repeat is unsafe or hopeless. For a failed HTTP exchange the rows follow
-the SDK's own retry rule, so such an error is never `True` when the retry loop refused
-to retry its response. Two errors the SDK never repeats itself follow their own rows: a
-`DeadlineExceededError` is transient when the call can be repeated without a second
-submission (always for a keyed call), and a retryable `TerminalJobError` is transient
-when the SDK generated the operation key, because repeating that call is the new
+the SDK's replay rules. A transient error can still reach the caller when attempts run
+out or a required wait exceeds `max_retry_after`. A `DeadlineExceededError` is
+non-transient if the key's retention period has elapsed or an upload replacement
+rotated the key. A retryable `TerminalJobError` is transient when the SDK generated
+the operation key and kept it, because repeating that call is the new
 submission the service asks for. After the service accepted a job for a call whose
 key the SDK generated, no other error is transient: repeating that call would submit a
 second job, so resume `job_id` instead. The same holds without a `job_id` once a job
@@ -939,13 +948,13 @@ prove a request was sent. For accepted jobs, follow row 3 of
 | `TranscriptionInterrupted` | `False`: an interrupt stops the caller; recovery is the explicit decision in row 1 of [Failure handling](#failure-handling) |
 | Any error without `job_id` on a call without `idempotency_key`, after a job submission (`phase` `"job_submit"` or `"submit"`) was sent and its response lost | `False`, whatever error then ended the call: the service may have accepted that job, and repeating the call as made would submit a second one. Continue a file upload with its saved key and upload ID through `resume(...)`; for URL or multipart input, repeat with `idempotency_key=error.operation_key` instead, which replays that job if it was accepted (row 5 of [Failure handling](#failure-handling)) |
 | Any error after the SDK rotated the upload operation key | `False`: the identical original call retains an expired identity. Follow [file upload recovery](#file-upload-recovery-and-expiry) with the error’s current `operation_key` and `upload_id`, or resume a known job; terminal refusals still stop recovery |
-| `DeadlineExceededError` | With `job_id` set: `True` for a keyed call or `resume`, `False` for a call without `idempotency_key` (resume that job; do not resubmit). Without one: `True` when `phase` is `"prepare"` or `"concurrency_wait"` (nothing was sent), when `phase` is `"sync_submit"` under `sync_replay="always"`, or when the caller supplied the key (`idempotency_key`, or `operation_key` to `resume`), so repeating replays the same submission; otherwise `False`, because repeating without `operation_key` would submit again |
+| `DeadlineExceededError` | `False` if the key retention period was exceeded. With `job_id` set: `True` for a keyed call or `resume`, `False` for a call without `idempotency_key` (resume that job; do not resubmit). Without one: `True` when `phase` is `"prepare"` or `"concurrency_wait"` (nothing was sent), or when the caller supplied the key (`idempotency_key`, or `operation_key` to `resume`), so repeating replays the same submission; otherwise `False`, because repeating without `operation_key` would submit again |
 | `TerminalJobError`, including `TerminalIntegrityError` | `True` when `retryable` is `True` and the SDK generated the operation key (an unkeyed `transcribe_file` or `transcribe_url`, including the job fallback), so repeating the call is a new submission; `False` for a keyed call or `resume`, which replay the same failed job |
 | Any other `APIError` with `job_id` set, on a `transcribe_file` or `transcribe_url` call without `idempotency_key` (not `resume`, whose errors follow the rows below) | `False` (resume that job; repeating the call would submit a second one) |
 | `APIConnectionError` from local file I/O or a closed client | `False` |
-| Other `APIConnectionError`, including `APITimeoutError` | `True` unless `retryable` is `False`; in the `"sync_submit"` phase only when `retryable` is `True`: nothing was sent, or `sync_replay="always"` replayed a request that failed after sending |
+| Other `APIConnectionError`, including `APITimeoutError` | `True` unless `retryable` is `False`; in the `"sync_submit"` phase only when `retryable` is `True`: nothing was sent |
 | `AuthenticationError`, `PermissionDeniedError` | `False` |
-| Other `APIStatusError`, including `RateLimitError` and `InternalServerError` | `True` only when `retryable` is `True` (see [retryable precedence](#retryable-precedence)); in the `"sync_submit"` phase additionally only for HTTP 429, a replayable refusal code proving the request did not run (`4001`, `4018`, `4019`, or `4021`), or, with `sync_replay="always"`, any other code. Synchronous errors always exclude the job-fallback refusals (`4002`, `4005`, `4006`, `4008`) and acceptance-ambiguous codes (`4003`, `4007`). With `sync_replay="always"`, a `"sync_submit"` 5xx is also `True` whatever `retryable` is, unless the service sent `retryable: false` or one of these excluded codes |
+| Other `APIStatusError`, including `RateLimitError` and `InternalServerError` | `True` only when `retryable` is `True` (see [retryable precedence](#retryable-precedence)); in the `"sync_submit"` phase additionally only for a 429 with no code or a known rate limit code, or a matching HTTP status and replayable refusal code proving the request did not run (`4001`, `4018`, `4019`, or `4021`). Synchronous errors always exclude the job-fallback refusals (`4002`, `4005`, `4006`, `4008`) and acceptance-ambiguous codes (`4003`, `4007`). |
 | Anything else, including `AmbiguousSubmissionError`, `UploadError`, and `APIResponseValidationError` | `False` |
 
 ### `RecoverableJobError`
@@ -979,7 +988,10 @@ APIError(
 ```
 
 Extends `MachineraError`. Every subclass below inherits this constructor and
-these public attributes. `message` is the exception's argument and is also an
+these public attributes. `attempts` counts HTTP attempts for the last step,
+including the first send. It is zero before any send. A deadline during retry
+backoff retains the last refusal's status, code and request ID.
+`message` is the exception's argument and is also an
 attribute. `str(error)` is `message`, followed by ` (request_id: <id>)` when
 `request_id` is known; quote that ID when contacting support. `status_code` is the HTTP status when available; `status: int | None`
 is a read-only alias. `code: int | None` and `retryable` expose service
@@ -987,7 +999,8 @@ guidance when available. `DeadlineExceededError` and `AmbiguousSubmissionError`
 always set `retryable=False`, including when constructed with a different value: the
 SDK never resends them itself. That does not make them permanent; whether repeating
 the call is safe is `is_transient`. A keyed `DeadlineExceededError` is transient
-unless upload replacement rotated the key; then continue with saved recovery context.
+unless the key retention period was exceeded or upload replacement rotated the key.
+After rotation continue with saved recovery context.
 IDs and `phase` describe recovery progress; `last_status` records the last observed
 job state. `phase` is one of `"prepare"`, `"concurrency_wait"`, `"sync_submit"`,
 `"job_submit"` (durable-job submission of a multipart file or a URL), or an
@@ -1033,12 +1046,12 @@ adds the keyword-only `ambiguous: bool` and forwards every other keyword to `API
 | `PayloadTooLargeError` | `APIStatusError` | HTTP 413, including non-JSON responses, or local size rejection with `status_code=None`. |
 | `UnprocessableEntityError` | `APIStatusError` | HTTP 422; correct the request content. |
 | `RateLimitError` | `APIStatusError` | HTTP 429 after eligible retries; inspect guidance. |
-| `InternalServerError` | `APIStatusError` | HTTP 5xx; see [`is_transient`](#machineraerror) and [`sync_replay`](#synchronous-replay). |
+| `InternalServerError` | `APIStatusError` | HTTP 5xx; see [`is_transient`](#machineraerror) and [synchronous replay](#synchronous-replay). |
 | `APIConnectionError` | `APIError` | Network, local I/O, or lifecycle failure. A local I/O failure's message names the original exception class and, when present, its `errno`, never a path. |
 | `APITimeoutError` | `APIConnectionError` | HTTP phase timeout where replay is safe. |
 | `APIResponseValidationError` | `APIError` | Malformed or unexpected response body or shape; never retried automatically. `status_code` is set when a response exists. |
 | `DeadlineExceededError` | `APIError`, `RecoverableJobError` | Call deadline, required wait, or explicit `max_polls` cap exhausted; recover accepted work. |
-| `AmbiguousSubmissionError` | `APIError` | Sync execution may have started; see row 4 of [Failure handling](#failure-handling). Controlled by [`sync_replay`](#synchronous-replay). |
+| `AmbiguousSubmissionError` | `APIError` | Sync execution may have started. See row 4 of [Failure handling](#failure-handling) and [synchronous replay](#synchronous-replay). |
 | `TerminalJobError` | `APIError` | Failed job observed during a status read, possibly HTTP 200, or an unrecognized status while polling; `last_status` holds the status. |
 | `UploadError` | `APIError` | Base upload failure type; non-429 service errors with codes `1001`, `1002`, `1003`, `1004`, `1005`, or `5016` raise it (or `IntegrityError`) instead of a status-specific class, except a failed job's `TerminalJobError`; `1001` is an `UploadError`, not a `NotFoundError`. See [retry guidance](#resume). |
 | `IntegrityError` | `UploadError` | Input changed during preparation or streaming. |
@@ -1063,17 +1076,19 @@ Other unsuccessful HTTP statuses use `APIStatusError` directly.
 | 1 | `TranscriptionInterrupted` | Stop; `is_transient` is always `False`. Save `operation_key`, `upload_id` and `job_id`, and continue later with the row that matches them. If `ambiguous` is `True`, follow row 4. |
 | 2 | `TerminalJobError`, including `TerminalIntegrityError` | The job failed; never `resume` it. Repeating the call with the same key replays this failed job and raises the same error. Record `code`. If `retryable` is `True`, a submission under a new key may succeed, as a new job and a new charge; `is_transient` is then `True` for an unkeyed call without upload key rotation, whose repeat is that new submission, and `False` for a keyed call or `resume`. |
 | 3 | Any other `APIError` with `job_id` set, excluding non-transient 4xx errors (row 7) | The job was accepted. Call `resume(job_id, response_format=...)` with the original format after a pause; it only polls and never charges again. A call with `idempotency_key` may instead be repeated as made when `is_transient` is `True`, which replays this job. A non-transient 4xx such as `NotFoundError` is final for this job (row 7), whether raised by the initial call or by `resume`: the initial call already polls the accepted job, and resuming repeats that same status read. A non-transient 4xx file upload submission refusal also stays final even if initialization recovered a job ID; do not bypass original-option validation by resuming it. If `resume` fails, a `TerminalJobError` follows row 2; any other failure except a non-transient 4xx (row 7), such as a 5xx, a malformed body, or a connection error, leaves the job unaffected, so `resume` again after a pause, within your own retry limit, whatever `is_transient` says. For a call without `idempotency_key`, `is_transient` is `False` here, because repeating that call would submit and bill a second job while this one may still run. |
-| 4 | `AmbiguousSubmissionError` | An unkeyed synchronous request may have run (default `sync_replay="never"` only), and no SDK call can tell whether it did. Repeating it, with or without a key, may bill it again, so treat it as failed for this input unless a second charge is acceptable. A key on every call avoids this case. |
-| 5 | `RecoverableJobError` (`DeadlineExceededError`) without `job_id`, or a lost job submission: an `APIConnectionError` or status error with `retryable` `True`, without `job_id`, in `phase` `"job_submit"` or `"submit"`; also a deadline or retryable connection/status error in a file upload after key rotation | By `phase`: `"prepare"` or `"concurrency_wait"`: nothing was sent; repeat the call as made. `"sync_submit"`: row 4 under the default, or repeat the call under `sync_replay="always"`. Any file upload after key rotation: continue with the current key and upload ID through file `resume(...)`. Any other phase: when `is_transient` is `True` (see the [`is_transient` table](https://github.com/machinera-labs/machinera-python/blob/main/api.md#machineraerror)), repeat the call as made; otherwise, for a file upload, use `resume(file=..., model=..., operation_key=error.operation_key, upload_id=error.upload_id)` with identical options. For a URL or multipart input, repeat with `idempotency_key=error.operation_key`. These continuations replay the job if it was accepted, because a lost submission's job may have been accepted and repeating the call as made could submit and bill a second one. |
+| 4 | `AmbiguousSubmissionError` | An unkeyed synchronous request may have run, and no SDK call can tell whether it did. Repeating it, with or without a key, may bill it again, so treat it as failed for this input unless a second charge is acceptable. A key on every call avoids this case. |
+| 5 | `RecoverableJobError` (`DeadlineExceededError`) without `job_id`, or a lost job submission: an `APIConnectionError` or status error with `retryable` `True`, without `job_id`, in `phase` `"job_submit"` or `"submit"`; also a deadline or retryable connection/status error in a file upload after key rotation | By `phase`: `"prepare"` or `"concurrency_wait"`: nothing was sent; repeat the call as made. `"sync_submit"`: row 4. Any file upload after key rotation: continue with the current key and upload ID through file `resume(...)`. Any other phase: when `is_transient` is `True` (see the [`is_transient` table](https://github.com/machinera-labs/machinera-python/blob/main/api.md#machineraerror)), repeat the call as made; otherwise, for a file upload, use `resume(file=..., model=..., operation_key=error.operation_key, upload_id=error.upload_id)` with identical options. For a URL or multipart input, repeat with `idempotency_key=error.operation_key`. These continuations replay the job if it was accepted, because a lost submission's job may have been accepted and repeating the call as made could submit and bill a second one. |
 | 6 | Any other error with `is_transient` `True` | Repeat the identical call, with the same key, after a pause. The SDK has already retried it. |
-| 7 | Anything else (`is_transient` `False`) | For synchronous codes `4003`/`4007`, processing may have started: save `request_id` and `operation_key` and contact support before resubmitting, even with `sync_replay="always"`. Other errors are permanent for this input, including a non-transient 4xx with `job_id` set on either the initial call or `resume`, except for the [caller-keyed recovery exception](https://github.com/machinera-labs/machinera-python/blob/main/api.md#machineraerror). This covers `AuthenticationError`, `PermissionDeniedError`, `BadRequestError`, `UnprocessableEntityError`, `PayloadTooLargeError`, `NotFoundError`, `ConflictError`, `UploadError` and `IntegrityError`, a status error that `is_transient` does not make transient (a bare 500 under the default `sync_replay="never"`, for example), a 5xx on the synchronous route under that default (it may have run; see row 4), and `APIConnectionError` from a closed client, from local file I/O such as a missing path, or with `retryable` `False`. Record the class name, `code`, and `request_id`. A new key is a new submission and a new charge. |
+| 7 | Anything else (`is_transient` `False`) | For synchronous codes `4003`/`4007`, processing may have started: save `request_id` and `operation_key` and contact support before resubmitting. Other errors are permanent for this input, including a non-transient 4xx with `job_id` set on either the initial call or `resume`, except for the [caller-keyed recovery exception](https://github.com/machinera-labs/machinera-python/blob/main/api.md#machineraerror). This covers `AuthenticationError`, `PermissionDeniedError`, `BadRequestError`, `UnprocessableEntityError`, `PayloadTooLargeError`, `NotFoundError`, `ConflictError`, `UploadError` and `IntegrityError`, a status error that `is_transient` does not make transient (a bare 500, for example), an ambiguous 5xx on the synchronous route (it may have run; see row 4), and `APIConnectionError` from a closed client, from local file I/O such as a missing path, or with `retryable` `False`. Record the class name, `code`, and `request_id`. A new key is a new submission and a new charge. |
 
 #### Retryable precedence
 
 An error built from a service response, including a failed job, always has `retryable`
-`True` or `False`, never `None`. A status error's `retryable` is the
-service's flag when it sends one, otherwise the SDK's code table, otherwise `True` only
-for HTTP 429, 502, 503, and 504. Whether an error is transient follows the first
+`True` or `False`, never `None`. A known code must be retryable in the SDK's code table
+and the service must not send `retryable: false`. For unknown or missing codes,
+an explicit boolean controls retryability. Without one, only HTTP 429 or 503
+with a valid retry hint qualifies. Certificate verification failures stop immediately.
+Whether an error is transient follows the first
 matching row of the [`is_transient` table](#machineraerror), which also covers the
 synchronous route and a lost job submission.
 

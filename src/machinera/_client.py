@@ -78,7 +78,7 @@ class Machinera(Core):
         max_concurrency: int | None = None,
         cancel_on_interrupt: bool = False,
         transport: Literal["auto", "job"] | httpx.BaseTransport = "auto",
-        sync_replay: Literal["never", "always"] = "never",
+        sync_replay: Literal["never"] = "never",
         http_client: httpx.Client | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,

@@ -108,7 +108,7 @@ class AsyncMachinera(Core):
         limits: Limits | None = None,
         max_concurrency: int | None = None,
         transport: Literal["auto", "job"] | httpx.AsyncBaseTransport = "auto",
-        sync_replay: Literal["never", "always"] = "never",
+        sync_replay: Literal["never"] = "never",
         http_client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,

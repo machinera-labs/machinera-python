@@ -60,7 +60,9 @@ from machinera import (
     UnprocessableEntityError,
     UploadError,
     __version__,
+    _core,
 )
+from machinera import _contract as contract
 
 
 def test_client_identity_equality_and_hashing() -> None:
@@ -80,6 +82,18 @@ def test_client_identity_equality_and_hashing() -> None:
         assert clients[first] == "first"
         assert clients[second] == "second"
     assert first._lifecycle.closed and second._lifecycle.closed
+
+
+def test_request_id_uses_the_contract_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _core.REQUEST_ID_HEADER == contract.REQUEST_ID_HEADER
+    monkeypatch.setattr(_core, "REQUEST_ID_HEADER", "x-test-request-id")
+    response = completed()
+    response.headers["x-test-request-id"] = "request-1"
+
+    with client(lambda _: response) as sdk:
+        assert sdk.resume("job-1").request_id == "request-1"
+        error = httpx.Response(400, headers=response.headers)
+        assert sdk._error(error).request_id == "request-1"
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -202,23 +216,23 @@ def test_lost_acceptance_reuses_body_and_key(failure: Any, asynchronous: bool) -
             io.BytesIO(b"audio"), model=MODEL, idempotency_key="saved", content_type="audio/wav"
         ).job_id
     assert len(submissions) == 2 and submissions[0] == submissions[1]
-    assert clock.sleeps == [0.4375]
+    assert clock.sleeps == [0.25]
 
 
-POST_SEND = [httpx.ReadTimeout, httpx.WriteError, httpx.RemoteProtocolError]
+POST_SEND = [httpx.ReadTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError]
 FALLBACK_REFUSALS = [4008]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_sync_replay_deadline_is_not_ambiguous(asynchronous: bool) -> None:
+def test_sync_deadline_after_send_is_ambiguous(asynchronous: bool) -> None:
     clock = Clock()
 
     def handler(request: httpx.Request) -> httpx.Response:
         clock.now += 20
         raise httpx.ReadTimeout("dropped after send")
 
-    with client(handler, clock, asynchronous=asynchronous, sync_replay="always") as sdk:
-        with pytest.raises(DeadlineExceededError) as caught:
+    with client(handler, clock, asynchronous=asynchronous) as sdk:
+        with pytest.raises(AmbiguousSubmissionError) as caught:
             sync_upload(sdk, deadline=10)
     assert caught.value.phase == "sync_submit" and caught.value.job_id is None
 
@@ -232,12 +246,22 @@ BARE_5XX = [
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("value", ["never", "always"])
-def test_sync_replay_is_a_constructor_setting(value: str, asynchronous: bool) -> None:
+def test_sync_replay_is_a_constructor_setting(asynchronous: bool) -> None:
     with client(lambda _: completed(), asynchronous=asynchronous) as sdk:
         assert sdk.sync_replay == "never"
-    with client(lambda _: completed(), asynchronous=asynchronous, sync_replay=value) as sdk:
-        assert sdk.sync_replay == value
+    with client(lambda _: completed(), asynchronous=asynchronous, sync_replay="never") as sdk:
+        assert sdk.sync_replay == "never"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_sync_replay_always_requires_migration(asynchronous: bool) -> None:
+    with pytest.raises(ValueError, match='sync_replay.*"always".*transport="job".*idempotency_key'):
+        with client(
+            lambda _: pytest.fail("unexpected HTTP"),
+            asynchronous=asynchronous,
+            sync_replay="always",
+        ):
+            pass
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -252,7 +276,7 @@ def test_sync_replay_rejects_other_values(value: Any, asynchronous: bool) -> Non
 @pytest.mark.parametrize(
     "hint,delay",
     [
-        (None, 0.4375),
+        (None, 0.25),
         ("4", 4),
         ("Tue, 14 Nov 2023 22:13:24 GMT", 4),
         ("2", 2),
@@ -515,7 +539,13 @@ def test_retries_bounded_and_poll_failures_have_separate_budget() -> None:
 
     with client(handler, clock, retry_policy=RetryPolicy(max_attempts=2)) as sdk:
         assert sdk.resume("job-1").job_id == "job-1"
-    assert calls == 6 and clock.sleeps == [0.4375, 1, 0.4375, 1, 0.4375]
+    assert calls == 6 and clock.sleeps == [
+        0.25,
+        RetryPolicy().poll_interval,
+        0.25,
+        RetryPolicy().poll_interval,
+        0.25,
+    ]
 
 
 def test_retry_exhaustion_and_fresh_operation_keys() -> None:
@@ -526,14 +556,15 @@ def test_retry_exhaustion_and_fresh_operation_keys() -> None:
         requests.append(request)
         raise httpx.ReadError("lost")
 
-    with client(handler, clock) as sdk:
+    with client(handler, clock, max_retries=2) as sdk:
         for _ in range(2):
-            with pytest.raises(APIConnectionError):
+            with pytest.raises(APIConnectionError) as caught:
                 sdk.transcribe_url("https://audio.example/a", model=MODEL)
+            assert caught.value.attempts == 3
     keys = [request.headers["idempotency-key"] for request in requests]
     assert len(requests) == 6 and len(set(keys[:3])) == len(set(keys[3:])) == 1
     assert keys[0] != keys[3]
-    assert clock.sleeps == [0.4375, 0.875] * 2
+    assert clock.sleeps == [0.25, 0.5] * 2
 
 
 def test_interrupt_preserves_accepted_job() -> None:
@@ -712,17 +743,14 @@ def test_late_acceptance_response_keeps_recovery_id() -> None:
     assert caught.value.request_id == "request-late"
 
 
-@pytest.mark.parametrize("policy", ["never", "always"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("code", FALLBACK_REFUSALS)
-def test_auto_sync_acceptance_refusal_falls_back_to_job(
-    code: int, asynchronous: bool, policy: str
-) -> None:
+def test_auto_sync_acceptance_refusal_falls_back_to_job(code: int, asynchronous: bool) -> None:
     requests = []
 
     handler = recorder(job_api(sync=lambda request: refused(code)), requests)
 
-    with client(handler, asynchronous=asynchronous, sync_replay=policy) as sdk:
+    with client(handler, asynchronous=asynchronous) as sdk:
         output = sdk.transcribe_file(io.BytesIO(b"audio"), model=MODEL, content_type="audio/wav")
     sync = [r for r in requests if r.url.path == "/v1/audio/transcriptions"]
     submit = [r for r in requests if r.url.path == "/v1/transcription_jobs"]
@@ -829,6 +857,22 @@ def test_sync_definitive_refusal_retries_same_transport(status: int, code: int |
     assert len(requests) == 2 and clock.sleeps == [2]
     assert all(r.url.path == "/v1/audio/transcriptions" for r in requests)
     assert requests[0].content == requests[1].content
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_default_poll_wait_uses_the_public_hint_without_a_header(asynchronous: bool) -> None:
+    clock = Clock()
+    read_times = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        read_times.append(clock.now)
+        return queued() if len(read_times) == 1 else completed()
+
+    with client(handler, clock, asynchronous=asynchronous) as sdk:
+        assert sdk.resume("job-1").job_id == "job-1"
+
+    assert read_times == [0, RetryPolicy().poll_interval]
+    assert RetryPolicy().poll_interval == contract.PENDING_POLL_RETRY_AFTER_SECONDS
 
 
 def test_poll_budget_exhaustion_keeps_job() -> None:
@@ -986,21 +1030,20 @@ def test_known_job_statuses_poll_until_completed() -> None:
     [
         ({"Retry-After": "Tue, 14 Nov 2023 22:13:27 GMT"}, 7),
         ({"retry-after-ms": "2500"}, 2.5),
-        ({"retry-after-ms": "2500", "Retry-After": "9"}, 2.5),
+        ({"retry-after-ms": "2500", "Retry-After": "9"}, 9),
         ({"retry-after-ms": "soon", "Retry-After": "3"}, 3),
         ({"Retry-After": "1.5"}, 1.5),
         ({"Retry-After": "4"}, 4),
-        ({"Retry-After": "nan"}, 0.4375),
-        ({"Retry-After": "inf"}, 0.4375),
-        ({"Retry-After": "-1"}, 0.4375),
-        ({"Retry-After": "1e3"}, 0.4375),
-        ({"Retry-After": "9" * 400}, 0.4375),
-        ({"retry-after-ms": "-5"}, 0.4375),
+        ({"Retry-After": "nan"}, 0.25),
+        ({"Retry-After": "inf"}, 0.25),
+        ({"Retry-After": "-1"}, 0.25),
+        ({"Retry-After": "1e3"}, 0.25),
+        ({"retry-after-ms": "-5"}, 0.25),
     ],
 )
 def test_retry_after_header_selects_the_wait(headers: dict[str, str], delay: float) -> None:
     clock = Clock()
-    responses = iter([httpx.Response(503, headers=headers)])
+    responses = iter([httpx.Response(503, json={"error": {"code": 4001}}, headers=headers)])
 
     with client(lambda _: next(responses, None) or completed(), clock) as sdk:
         sdk.resume("job-1")
@@ -1037,7 +1080,7 @@ def test_retry_and_status_logs_are_sanitized(
     transitions = [r for r in records if r.getMessage().startswith("Job ")]
     assert retry.levelno == logging.DEBUG
     assert retry.getMessage() == (
-        "Retrying POST /transcription_jobs in 0.438s after attempt 1 of 3 "
+        "Retrying POST /transcription_jobs in 0.250s after attempt 1 of 5 "
         "(status=503, code=4001, request_id=request-9)"
     )
     assert [(r.levelno, r.getMessage()) for r in transitions] == [
@@ -1053,7 +1096,7 @@ def test_job_poll_retry_logs_path_template(
     caplog: pytest.LogCaptureFixture, sdk_logger: logging.Logger
 ) -> None:
     caplog.set_level("DEBUG", logger="machinera")
-    responses = iter([httpx.Response(502)])
+    responses = iter([httpx.Response(502, json={"error": {"code": 4004}})])
     with client(lambda _: next(responses, None) or completed()) as sdk:
         sdk.resume("job-1")
     retry = next(
@@ -1127,7 +1170,7 @@ def test_poll_request_budget_is_separate_from_overall_deadline() -> None:
 
     with client(handler, clock, timeout=TimeoutPolicy(poll_request=2)) as sdk:
         output = sdk.resume("job-1", deadline=10)
-    assert len(requests) == 2 and output.elapsed_seconds == 3.4375
+    assert len(requests) == 2 and output.elapsed_seconds == 3.25
 
 
 @pytest.mark.parametrize("filename", [None, "recording.wav"])
@@ -1155,7 +1198,7 @@ def test_lost_submission_stays_non_transient_after_later_attempts(
         if final == "unsent":
             raise httpx.ConnectError("unreachable")
         if final == 3999:
-            return httpx.Response(429, json={"error": {"code": 3999}})
+            return httpx.Response(429, json={"error": {"code": 3999}}, headers={"Retry-After": "0"})
         return httpx.Response(503, json={"error": {"code": 4009}})
 
     errors = (APIConnectionError, InternalServerError, RateLimitError)
@@ -1261,32 +1304,26 @@ def test_file_upload_resume_deadline_before_acceptance_is_transient(asynchronous
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("policy,transient", [("never", False), ("always", True)])
-def test_sync_submit_deadline_transience_follows_replay_policy(
-    policy: str, transient: bool, asynchronous: bool
-) -> None:
+def test_sync_submit_deadline_transience(asynchronous: bool) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             503,
             json={"error": {"code": 4001, "retryable": True}},
-            headers={"Retry-After": "100"},
+            headers={"Retry-After": "10"},
         )
 
-    with client(handler, asynchronous=asynchronous, sync_replay=policy) as sdk:
+    with client(handler, asynchronous=asynchronous) as sdk:
         with pytest.raises(DeadlineExceededError) as caught:
             sdk.transcribe_file(
                 io.BytesIO(b"audio"), model=MODEL, content_type="audio/wav", deadline=5
             )
     assert caught.value.phase == "sync_submit" and caught.value.job_id is None
-    assert caught.value.is_transient is transient
+    assert not caught.value.is_transient
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("policy", ["never", "always"])
 @pytest.mark.parametrize("failure", POST_SEND)
-def test_post_send_failure_follows_replay_policy(
-    failure: Any, policy: str, asynchronous: bool
-) -> None:
+def test_post_send_failure_is_ambiguous(failure: Any, asynchronous: bool) -> None:
     clock = Clock()
     requests: list[httpx.Request] = []
 
@@ -1296,82 +1333,34 @@ def test_post_send_failure_follows_replay_policy(
             raise failure("Authorization: Bearer " + CREDENTIAL + " https://sensitive.example/")
         return httpx.Response(200, json={"text": "again"})
 
-    options = {"sync_replay": policy} if policy == "always" else {}
-    with client(handler, clock, asynchronous=asynchronous, **options) as sdk:
-        assert sdk.sync_replay == policy
-        if policy == "always":
-            assert sync_upload(sdk).text == "again"
-            first, second = requests
-            assert first.url.path == second.url.path == "/v1/audio/transcriptions"
-            assert first.content == second.content and first.headers == second.headers
-            assert clock.sleeps == [0.4375]
-        else:
-            with pytest.raises(AmbiguousSubmissionError) as caught:
-                sync_upload(sdk)
-            error = caught.value
-            assert len(requests) == 1 and error.is_transient is False
-            assert error.operation_key and error.phase == "sync_submit"
-            assert error.__cause__ is error.__context__ is None
-            assert CREDENTIAL not in str(error) and "https://" not in str(error)
-
-
-REPLAY_RESPONSES = (
-    [
-        pytest.param(
-            lambda status=status: httpx.Response(status, json={"error": {"retryable": True}}),
-            policy,
-            False,
-            policy == "always",
-            id=f"guided-{status}-{policy}",
-        )
-        for status in (502, 503, 504)
-        for policy in ("never", "always")
-    ]
-    + [
-        pytest.param(response, policy, keyed, replays, id=f"bare-{i}-{policy}-{keyed}")
-        for i, response in enumerate(BARE_5XX)
-        for policy, keyed, replays in (
-            ("always", False, True),
-            ("never", False, False),
-            ("always", True, False),
-        )
-    ]
-    + [
-        pytest.param(
-            lambda status=status, error=error: httpx.Response(status, json={"error": error}),
-            "always",
-            False,
-            False,
-            id=f"permanent-{status}-{i}",
-        )
-        for status in (500, 503)
-        for i, error in enumerate(({"retryable": False}, {"code": 4009, "retryable": False}))
-    ]
-)
+    with client(handler, clock, asynchronous=asynchronous) as sdk:
+        with pytest.raises(AmbiguousSubmissionError) as caught:
+            sync_upload(sdk)
+        error = caught.value
+        assert len(requests) == error.attempts == 1 and not error.is_transient
+        assert not clock.sleeps
+        assert error.operation_key and error.phase == "sync_submit"
+        assert error.__cause__ is error.__context__ is None
+        assert CREDENTIAL not in str(error) and "https://" not in str(error)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("response,policy,keyed,replays", REPLAY_RESPONSES)
-def test_server_response_follows_replay_policy(
-    response: Any, policy: str, keyed: bool, replays: bool, asynchronous: bool
-) -> None:
-    clock = Clock()
+@pytest.mark.parametrize(
+    "response",
+    BARE_5XX
+    + [
+        lambda status=status, flag=flag: httpx.Response(status, json={"error": {"retryable": flag}})
+        for status in (500, 502, 503, 504)
+        for flag in (True, False)
+    ],
+)
+def test_sync_never_replays_uncertain_server_errors(response: Any, asynchronous: bool) -> None:
     requests: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return response() if len(requests) == 1 else httpx.Response(200, json={"text": "again"})
-
-    with client(handler, clock, asynchronous=asynchronous, sync_replay=policy) as sdk:
-        if replays:
-            assert sync_upload(sdk).text == "again"
-            assert len(requests) == 2 and requests[0].content == requests[1].content
-            assert clock.sleeps == [0.4375]
-        else:
-            with pytest.raises(InternalServerError) as caught:
-                sync_upload(sdk, **({"idempotency_key": "key-1"} if keyed else {}))
-            assert len(requests) == 1 and caught.value.is_transient is False
-            assert caught.value.phase == ("job_submit" if keyed else "sync_submit")
+    with client(recorder(lambda _: response(), requests), asynchronous=asynchronous) as sdk:
+        with pytest.raises(InternalServerError) as caught:
+            sync_upload(sdk)
+    assert len(requests) == caught.value.attempts == 1
+    assert not caught.value.is_transient and caught.value.phase == "sync_submit"
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -1382,35 +1371,30 @@ def test_server_response_follows_replay_policy(
         (httpx.ReadTimeout, APITimeoutError),
         (httpx.WriteError, APIConnectionError),
         (httpx.ReadError, APIConnectionError),
-        (lambda: httpx.Response(503, json={"error": {"retryable": True}}), InternalServerError),
-    ]
-    + [(response, InternalServerError) for response in BARE_5XX],
+        (lambda: refused(4001), InternalServerError),
+    ],
 )
-def test_replay_exhaustion_is_bounded_and_transient(
+def test_keyed_replay_exhaustion_is_bounded_and_transient(
     failure: Any, kind: Any, attempts: int, asynchronous: bool
 ) -> None:
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        assert request.url.path == "/v1/audio/transcriptions"
+        assert request.url.path == "/v1/transcription_jobs"
+        assert request.headers["idempotency-key"] == "key-1"
         if isinstance(failure, type):
             raise failure("dropped after send")
         return failure()
 
     with client(
-        handler,
-        asynchronous=asynchronous,
-        sync_replay="always",
-        retry_policy=RetryPolicy(max_attempts=attempts),
+        handler, asynchronous=asynchronous, retry_policy=RetryPolicy(max_attempts=attempts)
     ) as sdk:
         with pytest.raises(kind) as caught:
-            sync_upload(sdk)
+            sync_upload(sdk, idempotency_key="key-1")
     error = caught.value
-    assert type(error) is kind and not isinstance(error, AmbiguousSubmissionError)
-    assert error.phase == "sync_submit" and error.is_transient
-    assert error.retryable is (failure not in BARE_5XX)
-    assert len(requests) == attempts
+    assert type(error) is kind and error.phase == "job_submit" and error.is_transient
+    assert error.retryable and len(requests) == error.attempts == attempts
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

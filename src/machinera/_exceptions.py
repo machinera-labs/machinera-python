@@ -4,11 +4,24 @@ import threading
 from typing import Any
 
 from ._contract import (
-    SYNC_ACCEPTANCE_AMBIGUOUS_CODES,
+    ERROR_CODES,
+    SYNC_CAP_FALLBACK_CODES,
     SYNC_FALLBACK_CODES,
     SYNC_REPLAYABLE_CODES,
     UPLOAD_EXPIRED_CODES,
 )
+
+
+def _matches_status(status: int | None, code: int) -> bool:
+    return code in ERROR_CODES and ERROR_CODES[code].status == status
+
+
+def sync_fallback_eligible(status: int | None, code: int | None) -> bool:
+    if code is None:
+        return status == 413
+    return _matches_status(status, code) and (
+        code in SYNC_FALLBACK_CODES or (status == 413 and code in SYNC_CAP_FALLBACK_CODES)
+    )
 
 
 def retry_eligible(
@@ -16,36 +29,16 @@ def retry_eligible(
     code: int | None,
     retryable: bool | None,
     replay_safe: bool,
-    replay_after_send: bool = False,
-    guidance: bool | None = None,
 ) -> bool:
-    """Classify status retries; see api.md#synchronous-replay and api.md#machineraerror."""
-    if not replay_safe and (code in SYNC_FALLBACK_CODES or code in SYNC_ACCEPTANCE_AMBIGUOUS_CODES):
+    if retryable is not True or status in (401, 403):
         return False
-    if (
-        replay_after_send
-        and not replay_safe
-        and status is not None
-        and 500 <= status < 600
-        and guidance is not False
-    ):
+    if replay_safe:
         return True
-    replayable = replay_safe or status == 429 or code in SYNC_REPLAYABLE_CODES or replay_after_send
-    return replayable and retryable is True and status not in (401, 403)
-
-
-def explicit_guidance(body: object) -> bool | None:
-    """The explicit retryable flag a service response carried, or None."""
-    value = body.get("retryable") if isinstance(body, dict) else None
-    return value if isinstance(value, bool) else None
-
-
-def connection_replayable(unsent: bool, replay_safe: bool, replay_after_send: bool) -> bool:
-    """Whether a failed exchange may be retried; the retry loop records it as retryable.
-
-    replay_after_send is the opt-in sync_replay="always" policy for synchronous requests.
-    """
-    return unsent or replay_safe or replay_after_send
+    if status == 429 and code is None:
+        return True
+    if code is None or not _matches_status(status, code):
+        return False
+    return status == 429 or (code in SYNC_REPLAYABLE_CODES and code not in SYNC_FALLBACK_CODES)
 
 
 class MachineraError(Exception):
@@ -56,7 +49,9 @@ class MachineraError(Exception):
         """True when repeating the identical call, as made, is safe and may succeed.
         See api.md#machineraerror for the decision table.
         """
-        if isinstance(self, TranscriptionInterrupted) or getattr(self, "_key_rotated", False):
+        if isinstance(self, APIError) and (self._local or self._key_rotated):
+            return False
+        if isinstance(self, TranscriptionInterrupted):
             return False
         sdk_key = getattr(self, "_caller_key", None) is False
         lost = getattr(self, "_submission_lost", False)
@@ -69,9 +64,9 @@ class MachineraError(Exception):
             if phase in ("prepare", "concurrency_wait"):
                 return True
             if phase == "sync_submit":
-                return bool(getattr(self, "_sync_replay", False))
+                return False
             return getattr(self, "_caller_key", None) is True
-        if not isinstance(self, APIError) or self._local:
+        if not isinstance(self, APIError):
             return False
         if isinstance(self, TerminalJobError):
             return self.retryable is True and sdk_key
@@ -86,8 +81,6 @@ class MachineraError(Exception):
                 self.code,
                 self.retryable,
                 unsent,
-                self._sync_replay,
-                explicit_guidance(self.body),
             )
         return False
 
@@ -119,6 +112,7 @@ class APIError(MachineraError):
     ) -> None:
         super().__init__(message)
         self.message = message
+        self.attempts = 0
         self.status_code = status_code
         self.body = body
         if code is not None and type(code) is not int:
@@ -139,7 +133,6 @@ class APIError(MachineraError):
         self._file_released: threading.Event | None = None
         self._multipart_cap: int | None = None
         self._local = False
-        self._sync_replay = False
         self._caller_key: bool | None = None
         self._submission_lost = False
         self._key_rotated = False

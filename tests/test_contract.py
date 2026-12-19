@@ -24,6 +24,7 @@ from support import (
 )
 
 import machinera as m
+from machinera import _contract as contract
 
 
 @pytest.mark.parametrize(
@@ -148,7 +149,7 @@ def test_deadline_override_with_disabled_phases(method: str) -> None:
 @pytest.mark.parametrize(
     "options,attempts",
     [
-        ({}, 3),
+        ({}, 5),
         ({"max_retries": 0}, 1),
         ({"max_retries": 5}, 6),
         ({"retry_policy": m.RetryPolicy(max_attempts=7)}, 7),
@@ -166,7 +167,9 @@ def test_retry_expansion(options: dict[str, Any], attempts: int) -> None:
             sdk.get_job("job-1")
         assert sdk.retry_policy.max_attempts == attempts
         if not options:
-            assert sdk.retry_policy == m.RetryPolicy(3, 0.5, 8, 1, None)
+            assert sdk.retry_policy == m.RetryPolicy(
+                5, 0.5, 8, contract.PENDING_POLL_RETRY_AFTER_SECONDS, None, 60
+            )
         assert sdk.limits == m.Limits(25 * 1024**2, 50 * 1024**2, 64 * 1024)
     assert len(calls) == attempts and caught.value.retryable is True
 
@@ -199,7 +202,7 @@ def test_invalid_durations(value: float) -> None:
                     method(b"fLaC", model=MODEL, deadline=value)
 
 
-@pytest.mark.parametrize("jitter,expected", [(0, [0.375, 0.75, 0.75]), (1, [0.5, 1, 1])])
+@pytest.mark.parametrize("jitter,expected", [(0, [0, 0, 0]), (1, [0.5, 1, 1])])
 def test_jitter_and_backoff_cap(jitter: float, expected: list[float]) -> None:
     clock = Clock()
     with m.Machinera(
@@ -208,7 +211,9 @@ def test_jitter_and_backoff_cap(jitter: float, expected: list[float]) -> None:
         sleeper=clock.sleep,
         random_source=lambda: jitter,
         retry_policy=m.RetryPolicy(max_attempts=4, max_delay=1),
-        transport=httpx.MockTransport(lambda _: httpx.Response(503)),
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(503, json={"error": {"code": 4001}})
+        ),
     ) as sdk:
         with pytest.raises(m.InternalServerError):
             sdk.get_job("job-1")
@@ -314,11 +319,8 @@ def test_status_errors_and_safe_body(status: int, kind: type[m.APIStatusError]) 
         error.status = 200
 
 
-def owned(
-    error: m.APIError, caller_key: bool | None, replay: bool = False, *, lost: bool = False
-) -> m.APIError:
+def owned(error: m.APIError, caller_key: bool | None, *, lost: bool = False) -> m.APIError:
     error._caller_key = caller_key
-    error._sync_replay = replay
     error._submission_lost = lost
     return error
 
@@ -385,7 +387,7 @@ def owned(
         (owned(m.DeadlineExceededError("x", phase="upload_put"), True), True),
         (owned(m.DeadlineExceededError("x", phase="poll", job_id="job-1"), None), True),
         (owned(m.TranscriptionInterrupted("x", phase="prepare"), False), False),
-        (owned(m.TranscriptionInterrupted("x", phase="sync_submit"), False, True), False),
+        (owned(m.TranscriptionInterrupted("x", phase="sync_submit"), False), False),
         (owned(m.TranscriptionInterrupted("x", phase="job_submit"), True), False),
         (owned(m.TranscriptionInterrupted("x", phase="poll", job_id="job-1"), None), False),
         (owned(m.APITimeoutError("x", retryable=True, phase="submit"), False, lost=True), False),
@@ -410,7 +412,6 @@ def owned(
                     phase="sync_submit",
                 ),
                 False,
-                replay=True,
             ),
             False,
         ),

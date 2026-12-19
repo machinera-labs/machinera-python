@@ -1,5 +1,5 @@
 """Generated service contract; do not edit."""
-# contract-sha256: 226b47175f903f8ef39679fbf36594264505c63d4a8901d728a6a046350f800e
+# contract-sha256: c63ab832e3bfe2326bf3511a79ae1c04329841c2bd616d0254070421d3888623
 
 from collections.abc import Mapping
 from typing import NamedTuple
@@ -126,6 +126,8 @@ UPLOAD_EXPIRED_CODES: frozenset[int] = frozenset({1003})
 
 SYNC_REPLAYABLE_CODES: frozenset[int] = frozenset({4001, 4008, 4018, 4019, 4021})
 
+PENDING_POLL_RETRY_AFTER_SECONDS: int = 2
+
 JOB_STATUSES: tuple[str, ...] = ("queued", "processing", "completed", "error")
 
 PENDING_JOB_STATUSES: frozenset[str] = frozenset({"processing", "queued"})
@@ -159,6 +161,8 @@ IDEMPOTENCY_KEY_HEADER: str = "Idempotency-Key"
 CONTENT_MD5_HEADER: str = "X-Content-MD5"
 
 RETRY_AFTER_HEADER: str = "Retry-After"
+
+REQUEST_ID_HEADER: str = "x-request-id"
 
 DEFAULT_SYNC_CAP_BYTES: int = 26214400
 

@@ -4,10 +4,10 @@ import asyncio
 import inspect
 import itertools
 import json
-import math
 import os
 import random
 import re
+import ssl
 import threading
 import time
 import uuid
@@ -24,17 +24,17 @@ import httpx
 from pydantic import ValidationError
 
 from ._contract import (
+    DEFAULT_IDEMPOTENCY_REPLAY_WINDOW_S,
     DEFAULT_MULTIPART_CAP_BYTES,
     ERROR_CODES,
     IDEMPOTENCY_KEY_HEADER,
     PENDING_JOB_STATUSES,
+    REQUEST_ID_HEADER,
     RESPONSE_FORMATS,
     RETRY_AFTER_HEADER,
     RETRYABLE_CODES,
     SERVED_LANGUAGE,
     SYNC_ACCEPTANCE_AMBIGUOUS_CODES,
-    SYNC_CAP_FALLBACK_CODES,
-    SYNC_FALLBACK_CODES,
     UPLOAD_ERROR_CODES,
     UPLOAD_EXPIRED_CODES,
     UPLOAD_INCOMPLETE_CODES,
@@ -62,11 +62,10 @@ from ._exceptions import (
     TranscriptionInterrupted,
     UnprocessableEntityError,
     UploadError,
-    connection_replayable,
     expired_upload,
-    explicit_guidance,
     invalid_response,
     retry_eligible,
+    sync_fallback_eligible,
 )
 from ._files import FileContent, FileInput, unpack_file, validate_headers
 from ._logs import configure_from_env, logger
@@ -94,7 +93,6 @@ from ._uploads import (
 )
 from ._version import __version__
 
-_SIZE_REFUSAL_CODES = {None, *SYNC_CAP_FALLBACK_CODES}
 _SECONDS = re.compile(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+")
 
 
@@ -114,8 +112,17 @@ def _token(value: Any) -> str | None:
 def _seconds(value: str | None, scale: float) -> float | None:
     if value is None or not _SECONDS.fullmatch(value.strip()):
         return None
-    seconds = float(value) / scale
-    return seconds if math.isfinite(seconds) else None
+    return float(value) / scale
+
+
+def _certificate_failure(error: BaseException | None) -> bool:
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return True
+        error = error.__cause__
+    return False
 
 
 def local_failure(error: OSError | httpx.HTTPError) -> APIConnectionError:
@@ -181,6 +188,8 @@ class _Call:
     operation_key: str
     clock: Callable[[], float]
     phase: str = "prepare"
+    attempts: int = 0
+    replay_end: float | None = None
     upload_id: str | None = None
     grant: Grant | None = field(default=None, repr=False)
     job_id: str | None = None
@@ -198,6 +207,12 @@ class _Call:
     submission_lost: bool = False
     key_rotated: bool = False
     interrupted: Callable[[], None] = lambda: None
+
+    def check_replay(self, delay: float = 0) -> None:
+        if self.replay_end is not None and self.clock() + delay >= self.replay_end:
+            error = DeadlineExceededError("Idempotency key retention period exceeded")
+            error._local = True
+            raise error
 
     def remaining(self) -> float:
         self.interrupted()
@@ -266,7 +281,7 @@ class Core:
     limits: Limits
     max_concurrency: int | None
     transport: Literal["auto", "job"]
-    sync_replay: Literal["never", "always"]
+    sync_replay: Literal["never"]
     _api_key: str = field(repr=False)
     _owns_http: bool
     _clock: Callable[[], float]
@@ -322,8 +337,13 @@ class Core:
             or url.path.rstrip("/") not in ("", "/v1")
         ):
             raise ValueError("base_url must be an HTTP(S) API address, optionally followed by /v1")
-        if sync_replay not in ("never", "always"):
-            raise ValueError("sync_replay must be never or always")
+        if sync_replay == "always":
+            raise ValueError(
+                'sync_replay="always" is no longer supported because it can duplicate charges. '
+                'Use transport="job" or pass idempotency_key to transcribe_file for safe retries.'
+            )
+        if sync_replay != "never":
+            raise ValueError('sync_replay must be "never"')
         if not isinstance(api_key, str) or not re.fullmatch(r"[!-~]+", api_key):
             raise ValueError("api_key must be a nonempty ASCII credential without whitespace")
         if max_concurrency is not None and (
@@ -378,16 +398,24 @@ class Core:
         token = _token(value)
         return token if token is not None and self._api_key not in token else None
 
-    def _retry_after(self, response: httpx.Response) -> float:
-        for name, scale in (("retry-after-ms", 1000.0), (RETRY_AFTER_HEADER, 1.0)):
-            seconds = _seconds(response.headers.get(name), scale)
-            if seconds is not None:
-                return seconds
-        value = response.headers.get(RETRY_AFTER_HEADER, "")
-        try:
-            return max(0.0, parsedate_to_datetime(value).timestamp() - self._wall_clock())
-        except (ValueError, TypeError, OverflowError):
-            return 0
+    def _retry_after(self, response: httpx.Response) -> float | None:
+        value = response.headers.get(RETRY_AFTER_HEADER)
+        seconds = _seconds(value, 1.0)
+        if seconds is None and value:
+            try:
+                seconds = max(0.0, parsedate_to_datetime(value).timestamp() - self._wall_clock())
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        milliseconds = _seconds(response.headers.get("retry-after-ms"), 1000.0)
+        if milliseconds is None:
+            return seconds
+        return max(seconds or 0, milliseconds)
+
+    def _backoff(self, attempt: int) -> float:
+        policy = self.retry_policy
+        return self._random() * min(
+            policy.max_delay, policy.initial_delay * 2.0 ** min(attempt, 1023)
+        )
 
     def _wait(self, call: _Call, delay: float) -> Flow[None]:
         if delay >= call.remaining():
@@ -405,12 +433,13 @@ class Core:
             raise invalid_response("Invalid error code", status_code=response.status_code)
         code = value if type(value) is int else None
         guidance = detail.get("retryable")
-        retryable = guidance if isinstance(guidance, bool) else None
-        if retryable is None:
+        if code in ERROR_CODES:
+            retryable = code in RETRYABLE_CODES and guidance is not False
+        elif isinstance(guidance, bool):
+            retryable = guidance
+        else:
             retryable = (
-                code in RETRYABLE_CODES
-                if code in ERROR_CODES
-                else response.status_code in (429, 502, 503, 504)
+                response.status_code in (429, 503) and self._retry_after(response) is not None
             )
         status = response.status_code
         cls: type[APIError] = {
@@ -463,7 +492,7 @@ class Core:
             body=body,
             code=code,
             retryable=retryable,
-            request_id=self._safe_token(response.headers.get("x-request-id")),
+            request_id=self._safe_token(response.headers.get(REQUEST_ID_HEADER)),
         )
         error._multipart_cap = multipart_cap
         return error
@@ -476,12 +505,16 @@ class Core:
         *,
         body: bytes | Multipart | UploadBody = b"",
         headers: dict[str, str] | None = None,
-        replay_safe: bool = True,
-        replay_after_send: bool = False,
         storage: bool = False,
         before_attempt: Callable[[], Flow[tuple[str, dict[str, str]] | None]] | None = None,
     ) -> Flow[httpx.Response]:
         policy = self.retry_policy
+        keyed = (
+            method == "POST"
+            and path in ("/uploads", "/transcription_jobs")
+            and bool(headers and headers.get(IDEMPOTENCY_KEY_HEADER))
+        )
+        replay_safe = method == "GET" or (storage and method == "PUT") or keyed
         for attempt in range(policy.max_attempts):
             if before_attempt is not None:
                 target = yield from before_attempt()
@@ -489,6 +522,10 @@ class Core:
                     return httpx.Response(204)
                 path, headers = target
             remaining = call.remaining()
+            if keyed:
+                if call.replay_end is None:
+                    call.replay_end = self._clock() + DEFAULT_IDEMPOTENCY_REPLAY_WINDOW_S
+                call.check_replay()
             request_end = self._clock() + call.timeout.poll_request
             cap = min(remaining, call.timeout.poll_request) if method == "GET" else remaining
             timeout = {
@@ -517,7 +554,7 @@ class Core:
             eligible = False
 
             def expired(request_end: float = request_end) -> BaseException:
-                if not (replay_safe or replay_after_send):
+                if not replay_safe:
                     return AmbiguousSubmissionError(
                         "Submission deadline exceeded; synchronous execution may have started",
                         retryable=False,
@@ -538,6 +575,7 @@ class Core:
             exchange = Send(request, body, min(cap, call.remaining()), expired, check, storage)
             started = self._clock()
             phase = call.phase
+            call.attempts = attempt + 1
             try:
                 response = yield exchange
             except (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
@@ -547,7 +585,11 @@ class Core:
                 )
                 if not unsent and method == "POST" and path == "/transcription_jobs":
                     call.submission_lost = True
-                if connection_replayable(unsent, replay_safe, replay_after_send):
+                if _certificate_failure(exc):
+                    error = APIConnectionError(
+                        "TLS certificate verification failed", retryable=False
+                    )
+                elif unsent or replay_safe:
                     cls = (
                         APITimeoutError
                         if isinstance(exc, httpx.TimeoutException)
@@ -570,7 +612,7 @@ class Core:
             finally:
                 received = exchange.response
                 if received is not None and not storage:
-                    call.request_id = self._safe_token(received.headers.get("x-request-id"))
+                    call.request_id = self._safe_token(received.headers.get(REQUEST_ID_HEADER))
                     status = received.status_code
                     if status == 202 or (path == "/uploads" and status in (200, 201)):
                         try:
@@ -617,26 +659,14 @@ class Core:
                     error.code,
                     error.retryable,
                     replay_safe,
-                    replay_after_send,
-                    explicit_guidance(error.body),
                 )
-            if isinstance(error, AmbiguousSubmissionError):
-                raise error
-            # Keep the definitive refusal available even at the operation deadline.
-            if (
-                call.phase == "submit"
-                and error.status_code == 410
-                and error.code in UPLOAD_EXPIRED_CODES
-            ):
-                raise error
-            call.remaining()
             if not eligible or attempt + 1 == policy.max_attempts:
                 raise error
-            delay = (0.75 + 0.25 * self._random()) * min(
-                policy.max_delay, policy.initial_delay * 2.0 ** min(attempt, 1023)
-            )
-            if response is not None:
-                delay = max(delay, self._retry_after(response))
+            hint = self._retry_after(response) if response is not None else None
+            if hint is not None and hint > policy.max_retry_after:
+                # Shortening a required minimum would retry too early.
+                raise error
+            delay = max(self._backoff(attempt), hint or 0)
             logger.debug(
                 "Retrying %s %s in %.3fs after attempt %d of %d "
                 "(status=%s, code=%s, request_id=%s)",
@@ -649,7 +679,15 @@ class Core:
                 error.code,
                 error.request_id or (None if storage else call.request_id),
             )
-            yield from self._wait(call, delay)
+            try:
+                if keyed:
+                    call.check_replay(delay)
+                yield from self._wait(call, delay)
+            except DeadlineExceededError as deadline:
+                deadline.code = error.code
+                deadline.status_code = error.status_code
+                deadline.request_id = error.request_id
+                raise
         raise AssertionError("Unreachable retry state")
 
     def _log_timing(
@@ -867,9 +905,7 @@ class Core:
         policy = self.retry_policy
         if replacements + 1 >= policy.max_attempts:
             raise expired_upload("Upload expiry retry budget exhausted. " + advice, status_code=410)
-        delay = (0.75 + 0.25 * self._random()) * min(
-            policy.max_delay, policy.initial_delay * 2.0 ** min(replacements, 1023)
-        )
+        delay = self._backoff(replacements)
         try:
             if delay + upload_seconds >= call.remaining():
                 raise DeadlineExceededError("Insufficient time for another upload")
@@ -1001,7 +1037,7 @@ class Core:
                     request_id=call.request_id,
                 )
             yield from self._wait(
-                call, max(self.retry_policy.poll_interval, self._retry_after(response))
+                call, max(self.retry_policy.poll_interval, self._retry_after(response) or 0)
             )
         raise DeadlineExceededError("Polling budget exhausted; resume the accepted job")
 
@@ -1058,8 +1094,6 @@ class Core:
                         "/audio/transcriptions",
                         body=body,
                         headers=body.headers,
-                        replay_safe=False,
-                        replay_after_send=self.sync_replay == "always",
                     )
                 except APIStatusError as error:
                     refusal = error
@@ -1070,12 +1104,7 @@ class Core:
                         else self._json(response)
                     )
                     return self._result(call, data, response_format, response.status_code)
-                sized = (
-                    isinstance(refusal, PayloadTooLargeError)
-                    and refusal.code in _SIZE_REFUSAL_CODES
-                )
-                unaccepted = refusal.code in SYNC_FALLBACK_CODES
-                if not (sized or unaccepted):
+                if not sync_fallback_eligible(refusal.status_code, refusal.code):
                     raise refusal
                 logger.info(
                     "sync_submit fallback to job reason_code=%s request_id=%s job_id=%s",
@@ -1238,7 +1267,7 @@ class Core:
         error.__context__ = None
         error.__cause__ = None
         if isinstance(error, APIError):
-            error._sync_replay = self.sync_replay == "always"
+            error.attempts = call.attempts
             error._caller_key = call.caller_key
             error._submission_lost = call.submission_lost
             error._key_rotated = call.key_rotated

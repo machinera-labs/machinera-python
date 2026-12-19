@@ -62,13 +62,14 @@ def test_cancel_wakes_poll_and_backoff(monkeypatch: pytest.MonkeyPatch, backoff:
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         if backoff:
-            return httpx.Response(503)
+            return httpx.Response(503, json={"error": {"code": 4001}})
         return httpx.Response(200, json={"id": "job-1", "status": "processing"})
 
     monkeypatch.setattr(Cancellation, "wait", wait)
     with Machinera(
         api_key=CREDENTIAL,
         transport=httpx.MockTransport(handler),
+        random_source=lambda: 1.0,
         retry_policy=RetryPolicy(poll_interval=100, initial_delay=100, max_delay=100),
     ) as sdk:
         with thread(lambda: sdk.resume("job-1")) as errors:
@@ -478,6 +479,7 @@ def test_interrupt_chains_to_default_and_cancels_thread(monkeypatch: pytest.Monk
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json={"id": "job-1", "status": "processing"})
         ),
+        random_source=lambda: 1.0,
         retry_policy=RetryPolicy(poll_interval=100),
     ) as sdk:
         with thread(lambda: sdk.resume("job-1")) as errors:

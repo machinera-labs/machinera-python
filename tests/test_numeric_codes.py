@@ -33,13 +33,11 @@ from machinera._uploads import Grant
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("policy", ["never", "always"])
 @pytest.mark.parametrize("retryable", [True, False, None])
 @pytest.mark.parametrize("code", sorted(SYNC_FALLBACK_CODES))
 def test_numeric_sync_to_job_fallback_acceptance(
     code: int,
     retryable: bool | None,
-    policy: str,
     asynchronous: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -61,7 +59,7 @@ def test_numeric_sync_to_job_fallback_acceptance(
             )
         return accepted() if request.method == "POST" else completed()
 
-    with client(handler, clock, asynchronous=asynchronous, sync_replay=policy) as sdk:
+    with client(handler, clock, asynchronous=asynchronous) as sdk:
         output = sdk.transcribe_file(b"fLaC", model=MODEL)
     assert [(request.method, request.url.path) for request in calls] == [
         ("POST", "/v1/audio/transcriptions"),
@@ -136,13 +134,11 @@ def test_fallback_gate_never_reads_retryable(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("policy", ["never", "always"])
 @pytest.mark.parametrize("retryable", [True, False, None])
 @pytest.mark.parametrize("code", sorted(SYNC_ACCEPTANCE_AMBIGUOUS_CODES))
 def test_ambiguous_sync_acceptance_never_replays_or_falls_back(
     code: int,
     retryable: bool | None,
-    policy: str,
     asynchronous: bool,
 ) -> None:
     calls: list[httpx.Request] = []
@@ -159,7 +155,7 @@ def test_ambiguous_sync_acceptance_never_replays_or_falls_back(
             headers={"x-request-id": "request-ambiguous"},
         )
 
-    with client(handler, clock, asynchronous=asynchronous, sync_replay=policy) as sdk:
+    with client(handler, clock, asynchronous=asynchronous) as sdk:
         with pytest.raises(m.InternalServerError) as caught:
             sdk.transcribe_file(b"fLaC", model=MODEL)
     error = caught.value
@@ -305,4 +301,4 @@ def test_lapsed_grant_preserves_ceiling_and_confirms_expiry(
     assert all(item["upload_deadline"] == deadline for item in returned)
     assert all(item["state"] == "pending" for item in returned)
     assert service.puts == ([] if expired else [AUDIO])
-    assert clock.sleeps == [0.4375]
+    assert clock.sleeps == [0.25]

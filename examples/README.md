@@ -100,7 +100,7 @@ responses and require no live key or service access.
 
 These examples require the SDK and the numeric-code API. On API failures,
 `handle_errors.py` prints the integer error code and request ID (or `None` when
-unavailable), followed by fixed recovery guidance, to stderr. Local argument
+unavailable), the attempt count, and fixed recovery guidance, to stderr. Local argument
 errors print only fixed guidance. A zero Retry-After
 value still leaves the SDK’s bounded retry delays in effect.
 

@@ -107,8 +107,8 @@ a limit takes the smaller route. About 13 minutes of 16 kHz 16-bit mono WAV, or 
 only the SDK's choice, never the service's limits.
 
 - **Latency:** a synchronous request returns in one round trip. A durable job adds
-  submission, waiting to start, and polling (every `RetryPolicy.poll_interval`, 1 second by
-  default).
+  submission, waiting to start, and polling. The [default poll interval](https://github.com/machinera-labs/machinera-python/blob/main/api.md#defaults)
+  follows the service's pending-job `Retry-After` hint.
 - **Automatic fallback:** see the API reference for
   [sync-to-job fallback conditions](https://github.com/machinera-labs/machinera-python/blob/main/api.md#transcribe_file).
 - **Duplicate charges:** an unkeyed synchronous request may already have run and been
@@ -134,8 +134,9 @@ made, is safe and may succeed; remembered `job_id` or key context also matters.
 Pass `idempotency_key` on every call and re-raise interrupts as plain
 `KeyboardInterrupt`, as the [harness recipe](#evaluation-harnesses) does.
 
-A status error's `retryable` is the service's flag when it sends one, otherwise the
-SDK's code table, otherwise `True` only for HTTP 429, 502, 503, and 504. Whether an
+A known permanent code or an explicit `retryable: false` stops automatic retries.
+For other responses see [retryable precedence](https://github.com/machinera-labs/machinera-python/blob/main/api.md#retryable-precedence).
+Whether an
 error is transient follows the first matching row of the
 [`is_transient` table](https://github.com/machinera-labs/machinera-python/blob/main/api.md#machineraerror), which also covers the synchronous route
 and a lost job submission. An error built from a service
@@ -659,13 +660,20 @@ it for one call. See the canonical [polling and recovery rule](https://github.co
 and request sizes. See the API reference's [Defaults table](https://github.com/machinera-labs/machinera-python/blob/main/api.md#defaults)
 for every setting, its default value, and its meaning.
 
-The SDK retries network failures and the status errors that the rule under
-[Failure handling](https://github.com/machinera-labs/machinera-python/blob/main/api.md#failure-handling) makes transient, only when resending is safe or
-`sync_replay="always"` allows it. Pauses are
-`min(initial_delay * 2**retry, max_delay)` times a random factor in `[0.75, 1]`, and a
-`Retry-After` header with a positive value sets a minimum. `Retry-After: 0` means
-no known timed minimum; bounded backoff still applies. A pause that cannot finish before the deadline
-raises `DeadlineExceededError`. `max_retries=n` is shorthand for `n + 1` attempts.
+Both clients retry temporary failures automatically. For example, a busy response
+(`503`, code `4001`) can retry the same file. Each job submission keeps its
+idempotency key across attempts. To recover automatically from a lost response or
+a transfer error (`4004`), use `transport="job"` or pass an `idempotency_key`.
+Synchronous submissions have no deduplication. Both clients stop when work may
+have started and reject `sync_replay="always"` with `ValueError` at construction.
+
+Set `retry_policy=RetryPolicy(max_attempts=4)` to allow four attempts per step
+and `timeout=TimeoutPolicy(deadline=120)` for a two-minute total budget.
+`max_retries=0` disables transient retries. Each retry uses exponential backoff
+with full jitter. A positive `Retry-After` sets a minimum. If it exceeds
+`max_retry_after`, the SDK returns the error without retrying early.
+If the pause cannot fit the remaining time, the SDK raises `DeadlineExceededError`.
+Inspect `error.attempts` and `error.request_id` on an `APIError` to diagnose failures.
 
 ## Logging
 

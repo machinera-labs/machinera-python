@@ -20,6 +20,7 @@ from pydantic import (
 from ._contract import (
     DEFAULT_SYNC_CAP_BYTES,
     MAX_DESCRIPTOR_BYTES,
+    PENDING_POLL_RETRY_AFTER_SECONDS,
     RESPONSE_FORMATS,
 )
 
@@ -100,7 +101,7 @@ class RetryPolicy:
     """Replay-safe step attempts, backoff and polling; field declarations set defaults.
 
     max_attempts includes the initial request. Exponential backoff starts at
-    initial_delay and is capped by max_delay before uniform jitter in [0.75, 1].
+    initial_delay and is capped by max_delay before uniform jitter in [0, 1].
 
     Positive Retry-After is a minimum; zero leaves bounded backoff in effect.
     poll_interval sets normal polling cadence; polling ends at the call's deadline.
@@ -109,16 +110,17 @@ class RetryPolicy:
     https://www.python-httpx.org/advanced/transports/
     """
 
-    max_attempts: int = 3
+    max_attempts: int = 5
     initial_delay: float = 0.5
     max_delay: float = 8
-    poll_interval: float = 1
+    poll_interval: float = PENDING_POLL_RETRY_AFTER_SECONDS
     max_polls: int | None = None
+    max_retry_after: float = 60
 
     def __post_init__(self) -> None:
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("max_attempts must be a positive integer")
-        for name in ("initial_delay", "max_delay", "poll_interval"):
+        for name in ("initial_delay", "max_delay", "poll_interval", "max_retry_after"):
             positive(getattr(self, name), name)
         if self.initial_delay > self.max_delay:
             raise ValueError("delays must satisfy initial_delay <= max_delay")

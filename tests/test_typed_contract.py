@@ -93,20 +93,16 @@ def test_every_contract_error_maps_to_its_exception(entry: contract.ErrorCode) -
     assert error.body is not None and error.body["code"] == entry.code
 
 
-@pytest.mark.parametrize(
-    "status,retryable", [(429, True), (502, True), (503, True), (504, True), (500, False)]
-)
+@pytest.mark.parametrize("status", [429, 502, 503, 504, 500])
 @pytest.mark.parametrize("body", [{"json": {"error": {}}}, {"text": "<html>busy</html>"}])
-def test_status_heuristic_without_service_guidance(
-    status: int, retryable: bool, body: dict[str, Any]
-) -> None:
+def test_status_alone_does_not_authorize_replay(status: int, body: dict[str, Any]) -> None:
     calls: list[httpx.Request] = []
     with client(recorder(lambda _: httpx.Response(status, **body), calls)) as sdk:
         with pytest.raises(m.APIStatusError) as caught:
             sdk.get_job("job-1")
     error = caught.value
-    assert len(calls) == (m.RetryPolicy().max_attempts if retryable else 1)
-    assert error.code is None and error.retryable is retryable
+    assert len(calls) == error.attempts == 1
+    assert error.code is None and error.retryable is False
 
 
 @pytest.mark.parametrize(
@@ -114,7 +110,7 @@ def test_status_heuristic_without_service_guidance(
     [
         (body, attempts, status, operation, m.APIError)
         for body, attempts in [
-            ({"error": {"code": error_code(503, False), "retryable": True}}, 2),
+            ({"error": {"code": error_code(503, False), "retryable": True}}, 1),
             ({"error": {"code": 4001, "retryable": False}}, 1),
             ({"error": {"code": 4001}}, 2),
             ({"error": {"code": error_code(503, False)}}, 1),
@@ -167,7 +163,7 @@ def test_retry_guidance_precedence(
             return completed()
         calls.append(request)
         if len(calls) == 1:
-            return httpx.Response(status, json=body) if body is not None else httpx.Response(status)
+            return httpx.Response(status, json=body, headers={"Retry-After": "0"})
         if method == "POST":
             return accepted()
         return completed()

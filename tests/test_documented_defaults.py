@@ -336,7 +336,9 @@ def test_readme_provider_recipe_classifies_failures() -> None:
     assert readme_provider(answer(lambda n: accepted())).transcribe(WAV) == "hi"  # type: ignore[attr-defined]
     # A bare 500 to a sent keyed submission may hide an accepted job; repeating it is safe.
     for status, permanent in ((429, False), (503, False), (500, False), (400, True)):
-        provider = readme_provider(answer(lambda n, s=status: httpx.Response(s, json={})))
+        provider = readme_provider(
+            answer(lambda n, s=status: httpx.Response(s, json={}, headers={"Retry-After": "0"}))
+        )
         expected = PermanentError if permanent else machinera.APIStatusError
         with pytest.raises(expected):
             provider.transcribe(WAV)  # type: ignore[attr-defined]
@@ -533,7 +535,7 @@ def test_readme_provider_recipe_resumes_after_a_rate_limited_status_read() -> No
 
     def poll(n: int) -> httpx.Response:
         if n <= ATTEMPTS:
-            return httpx.Response(429, json={"error": {"code": 3999}})
+            return httpx.Response(429, json={"error": {"code": 3999}}, headers={"Retry-After": "0"})
         return completed("hi")
 
     provider = readme_provider(job_service(requests, lambda n: accepted(), poll), clock)

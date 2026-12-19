@@ -21,6 +21,7 @@ from support import (
 )
 
 from machinera import APIError, Limits, RetryPolicy
+from machinera._contract import ERROR_CODES
 
 
 @pytest.fixture(params=[False, True], ids=["blocking", "async"])
@@ -113,7 +114,7 @@ def test_sync_timing_and_fallback(
         clock.now += 2
         if request.url.path.endswith("/audio/transcriptions"):
             return httpx.Response(
-                200 if code is None else 503,
+                200 if code is None else ERROR_CODES[code].status,
                 json=result() if code is None else {"error": {"code": code}},
                 headers={"x-request-id": "sync-request"},
             )
@@ -240,4 +241,4 @@ def test_retry_attempt_timings_and_total_include_backoff(
         sdk.transcribe_url(SIGNED, model=MODEL)
     logs = messages(caplog)
     assert len([line for line in logs if line.startswith("job_submit 1.0s")]) == 2
-    assert logs[-1] == "total 3.4s request_id=request-1 job_id=job-1"
+    assert logs[-1] == "total 3.2s request_id=request-1 job_id=job-1"

@@ -228,7 +228,8 @@ def test_error_example_safe_messages(
     assert expected in captured.err
     for sensitive in (CREDENTIAL, str(source), "private-audio", "private-server-message"):
         assert sensitive not in captured.err
-    assert len(calls) == (3 if status == 429 else 1)
+    assert len(calls) == (5 if status == 429 else 1)
+    assert f"attempts: {len(calls)}" in captured.err
 
 
 def test_ambiguous_submission_is_not_retried(
@@ -560,7 +561,7 @@ def test_error_example_resumes_rate_limited_unkeyed_fallback(
         True,
         False,
     )
-    assert [request.method for request in calls] == ["POST", "POST", "GET", "GET", "GET"]
+    assert [request.method for request in calls] == ["POST", "POST"] + ["GET"] * 5
     err = capsys.readouterr().err
     assert "Row 3: resume that job within your retry budget." in err
     assert "permanent" not in err
@@ -607,7 +608,7 @@ def test_error_output_components(
     output = capsys.readouterr()
     assert output.out == ""
     identity, guidance = output.err.splitlines()
-    assert identity == "Error code: 1009; request ID: request-1"
+    assert identity == "Error code: 1009; request ID: request-1; attempts: 1"
     assert guidance.startswith("Row 7")
     documentation = (EXAMPLES / "README.md").read_text()
     assert "[error output](#error-output)" in documentation

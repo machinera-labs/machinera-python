@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-18
+
+### Breaking
+
+- Both clients now raise `ValueError` at construction for `sync_replay="always"`.
+  Replaying synchronous requests can duplicate work and charges. For safe retries
+  after sending, use `transport="job"` or pass an `idempotency_key` to
+  `transcribe_file` on the original call. The default remains `"never"`.
+
+### Changed
+
+- `RetryPolicy.poll_interval` now defaults to the service's pending-job `Retry-After` hint.
+  The effective cadence for responses with that hint stays the same because the SDK
+  already waited for the longer of the configured interval and the hint.
+- Allow five attempts per step with full jitter. Stop when a required retry delay
+  exceeds `RetryPolicy.max_retry_after`. Report the attempt count on `APIError`.
+- Respect permanent error codes even when a response suggests retrying. For
+  unknown or missing codes without guidance, require a retry hint on 429 or 503.
+- Limit synchronous retries to safe refusals and failures before sending.
+  A refusal code must match its declared HTTP status before either client
+  retries the request or submits it as a job.
+
 ## 0.2.4 — 2026-11-06
 
 0.2.4 is the first published release containing the 0.2.3 changes plus the

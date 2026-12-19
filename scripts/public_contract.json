@@ -280,7 +280,8 @@
       "public_code": 3003,
       "status": 429,
       "type": "rate_limit_exceeded",
-      "retryable": false
+      "retryable": false,
+      "retired": true
     },
     {
       "public_code": 3004,
@@ -442,7 +443,8 @@
       "public_code": 5004,
       "status": 502,
       "type": "api_error",
-      "retryable": false
+      "retryable": false,
+      "retired": true
     },
     {
       "public_code": 5005,
@@ -561,6 +563,7 @@
     ]
   },
   "constants": {
+    "PENDING_POLL_RETRY_AFTER_SECONDS": 2,
     "JOB_STATUSES": [
       "queued",
       "processing",
@@ -615,6 +618,7 @@
     "IDEMPOTENCY_KEY_HEADER": "Idempotency-Key",
     "CONTENT_MD5_HEADER": "X-Content-MD5",
     "RETRY_AFTER_HEADER": "Retry-After",
+    "REQUEST_ID_HEADER": "x-request-id",
     "DEFAULT_SYNC_CAP_BYTES": 26214400,
     "MAX_BATCH_SUBMISSIONS": 64,
     "BATCH_SUBMIT_SOURCES": [

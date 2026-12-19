@@ -45,7 +45,6 @@ def test_logger_excludes_secrets_at_every_emitted_level(
         handler,
         asynchronous=asynchronous,
         limits=Limits(1, 1) if route == "upload" else Limits(),
-        sync_replay="always",
     ) as sdk:
         if route == "url":
             sdk.transcribe_url(SIGNED, model=MODEL)

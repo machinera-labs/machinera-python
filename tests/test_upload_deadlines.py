@@ -369,6 +369,7 @@ def test_first_observation_can_follow_local_completion_by_more_than_grace(
         handler,
         clock,
         asynchronous=asynchronous,
+        retry_policy=m.RetryPolicy(max_retry_after=400),
         limits=m.Limits(1, 2),
         wall_clock=lambda: WALL + clock.now,
     ) as sdk:

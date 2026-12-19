@@ -68,7 +68,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Correct the local configuration or input before retrying.", file=sys.stderr)
         return 1
     except APIError as error:
-        print(f"Error code: {error.code}; request ID: {error.request_id}", file=sys.stderr)
+        print(
+            f"Error code: {error.code}; request ID: {error.request_id}; attempts: {error.attempts}",
+            file=sys.stderr,
+        )
         print(recovery_guidance(error), file=sys.stderr)
         return 1
     sys.stdout.write(result.text)

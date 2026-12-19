@@ -100,7 +100,7 @@ def test_expired_submission_reuploads_identical_file(slow: bool, asynchronous: b
     assert service.submits[1][0] != "saved-key"
     assert len(service.submits) == 2 and len(service.accepted) == 1
     assert source.tell() == 4 and not source.closed
-    assert clock.sleeps == [0.4375]
+    assert clock.sleeps == [0.25]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
